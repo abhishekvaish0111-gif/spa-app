@@ -1,0 +1,43 @@
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import db from '../db.js';
+import { sign, auth } from '../middleware/auth.js';
+
+const r = Router();
+
+const slugify = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'spa';
+
+// Sign up: creates a tenant (the spa) + an owner user in one step.
+r.post('/signup', (req, res) => {
+  const { name, email, password, spaName } = req.body || {};
+  if (!name || !email || !password || !spaName) return res.status(400).json({ error: 'name, email, password, spaName are required' });
+  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) return res.status(409).json({ error: 'Email already registered' });
+
+  let slug = slugify(spaName);
+  while (db.prepare('SELECT 1 FROM tenants WHERE slug = ?').get(slug)) slug += '-' + Math.floor(Math.random() * 1000);
+
+  const tx = db.transaction(() => {
+    const t = db.prepare('INSERT INTO tenants (name, slug, email) VALUES (?, ?, ?)').run(spaName, slug, email);
+    const hash = bcrypt.hashSync(password, 10);
+    const u = db.prepare('INSERT INTO users (tenant_id, name, email, password_hash, role) VALUES (?, ?, ?, ?, ?)')
+      .run(t.lastInsertRowid, name, email, hash, 'owner');
+    return db.prepare('SELECT id, tenant_id, name, email, role FROM users WHERE id = ?').get(u.lastInsertRowid);
+  });
+  const user = tx();
+  res.json({ token: sign(user), user });
+});
+
+r.post('/login', (req, res) => {
+  const { email, password } = req.body || {};
+  const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email || '');
+  if (!row || !bcrypt.compareSync(password || '', row.password_hash)) return res.status(401).json({ error: 'Invalid email or password' });
+  const user = { id: row.id, tenant_id: row.tenant_id, name: row.name, email: row.email, role: row.role };
+  res.json({ token: sign(user), user });
+});
+
+r.get('/me', auth, (req, res) => {
+  const tenant = req.tenantId ? db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.tenantId) : null;
+  res.json({ user: req.user, tenant });
+});
+
+export default r;
